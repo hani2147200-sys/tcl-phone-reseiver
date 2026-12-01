@@ -239,9 +239,61 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
             } catch (_: Exception) {}
         }.start()
-
         // 2. استقبال الصوت النقي (8889)
         Thread {
             try {
                 val sampleRate = 44100
                 val minBuf = AudioTrack.getMinBufferSize(
+                    sampleRate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
+                )
+                audioTrack = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(minBuf * 2)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+                audioTrack?.play()
+                                audioServer = ServerSocket(8889)
+                while (isRunning.get()) {
+                    val client = audioServer!!.accept().apply { tcpNoDelay = true }
+                    val input = DataInputStream(client.getInputStream())
+                    try {
+                        while (isRunning.get()) {
+                            val length = input.readInt()
+                            if (length <= 0 || length > 200_000) break
+                            val data = ByteArray(length)
+                            input.readFully(data)
+                            audioTrack?.write(data, 0, data.size)
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        client.close()
+                    }
+                }
+            } catch (_: Exception) {}
+        }.start()
+    }
+
+    private fun stopServers() {
+        isRunning.set(false)
+        try { videoServer?.close(); audioServer?.close() } catch (_: Exception) {}
+        try { videoDecoder?.stop(); videoDecoder?.release() } catch (_: Exception) {}
+        try { audioTrack?.stop(); audioTrack?.release() } catch (_: Exception) {}
+    }
+
+    override fun onDestroy() {
+        stopServers()
+        super.onDestroy()
+    }
+}
