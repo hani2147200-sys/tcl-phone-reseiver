@@ -242,7 +242,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         // 2. استقبال الصوت النقي (8889)
         Thread {
             try {
-                val sampleRate = 44100
+                val sampleRate = 48000
                 val minBuf = AudioTrack.getMinBufferSize(
                     sampleRate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
                 )
