@@ -1,262 +1,222 @@
 package com.dz.tclreceiver
 
+import android.content.Context
 import android.content.pm.ActivityInfo
-import android.content.res.Configuration
-import android.graphics.Color
 import android.media.*
-import android.os.Build
+import android.net.wifi.WifiManager
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.view.*
-import android.widget.Button
-import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.TextView
+import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import java.io.DataInputStream
-import java.net.InetSocketAddress
+import java.io.PrintWriter
 import java.net.ServerSocket
+import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
 
-class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
+class MainActivity : AppCompatActivity() {
 
-    private lateinit var videoContainer: FrameLayout
     private lateinit var surfaceView: SurfaceView
-    private lateinit var topOverlay: LinearLayout
     private lateinit var tvStatus: TextView
-    private lateinit var statusDot: View
+    private lateinit var tvIp: TextView
+    private lateinit var topBar: LinearLayout
+    private lateinit var remotePanel: LinearLayout
+    private lateinit var btnOrientation: Button
     private lateinit var btnAspect: Button
-    private lateinit var btnFullScreen: Button
+    private lateinit var btnToggleRemote: Button
+    private lateinit var btnHideUi: Button
 
     private var videoDecoder: MediaCodec? = null
     private var audioTrack: AudioTrack? = null
     private var videoServer: ServerSocket? = null
     private var audioServer: ServerSocket? = null
+    private var controlServer: ServerSocket? = null
+    private var controlWriter: PrintWriter? = null
 
-    private val isRunning = AtomicBoolean(false)
-    private val decoderLock = Any()
-    private var needSync = true
-    private var isLandscape = false
-    private var aspectMode = 0
-    private val hideHandler = Handler(Looper.getMainLooper())
-    private val hideRunnable = Runnable { topOverlay.visibility = View.GONE }
+    private val isRunning = AtomicBoolean(true)
+    private var isLandscape = true
+    private var isStretch = false
+    private var uiHidden = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_main)
 
-        videoContainer = findViewById(R.id.videoContainer)
         surfaceView = findViewById(R.id.surfaceView)
-        topOverlay = findViewById(R.id.topOverlay)
         tvStatus = findViewById(R.id.tvStatus)
-        statusDot = findViewById(R.id.statusDot)
+        tvIp = findViewById(R.id.tvIp)
+        topBar = findViewById(R.id.topBar)
+        remotePanel = findViewById(R.id.remotePanel)
+        btnOrientation = findViewById(R.id.btnOrientation)
         btnAspect = findViewById(R.id.btnAspect)
-        btnFullScreen = findViewById(R.id.btnFullScreen)
+        btnToggleRemote = findViewById(R.id.btnToggleRemote)
+        btnHideUi = findViewById(R.id.btnHideUi)
 
-        surfaceView.holder.addCallback(this)
+        tvIp.text = "IP الهاتف: ${getLocalIpAddress()}"
 
-        videoContainer.setOnClickListener {
-            if (topOverlay.visibility == View.VISIBLE) topOverlay.visibility = View.GONE
-            else showOverlayTemporarily()
-        }
+        setupButtons()
+        setupTouchControl()
+        startVideoServer()
+        startAudioServer()
+        startControlServer()
+    }
 
-        btnFullScreen.setOnClickListener {
+    private fun setupButtons() {
+        btnOrientation.setOnClickListener {
             isLandscape = !isLandscape
-            requestedOrientation = if (isLandscape) ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-            else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            requestedOrientation = if (isLandscape) {
+                btnOrientation.text = "عمودي"
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            } else {
+                btnOrientation.text = "أفقي"
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
+            surfaceView.postDelayed({ updateSurfaceAspect() }, 200)
         }
 
         btnAspect.setOnClickListener {
-            aspectMode = (aspectMode + 1) % 3
-            btnAspect.text = when (aspectMode) {
-                0 -> "متناسق 16:9"
-                1 -> "تكبير Zoom"
-                else -> "تمديد Stretch"
-            }
-            applyVideoAspectRatio()
+            isStretch = !isStretch
+            btnAspect.text = if (isStretch) "ملء الشاشة" else "16:9 متناسق"
+            updateSurfaceAspect()
         }
 
-        updateLayoutForOrientation(resources.configuration.orientation)
+        btnToggleRemote.setOnClickListener {
+            remotePanel.visibility = if (remotePanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
+
+        btnHideUi.setOnClickListener {
+            uiHidden = true
+            topBar.visibility = View.GONE
+            remotePanel.visibility = View.GONE
+            Toast.makeText(this, "اضغط مرتين لإظهار الأزرار", Toast.LENGTH_SHORT).show()
+        }
+
+        val cmdButtons = mapOf(
+            R.id.btnUp to "UP",
+            R.id.btnDown to "DOWN",
+            R.id.btnLeft to "LEFT",
+            R.id.btnRight to "RIGHT",
+            R.id.btnOk to "OK",
+            R.id.btnBack to "BACK",
+            R.id.btnHome to "HOME",
+            R.id.btnVolUp to "VOL_UP",
+            R.id.btnVolDown to "VOL_DOWN",
+            R.id.btnMute to "MUTE"
+        )
+        cmdButtons.forEach { (id, cmd) ->
+            findViewById<Button>(id)?.setOnClickListener { sendCommand(cmd) }
+        }
     }
 
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-        updateLayoutForOrientation(newConfig.orientation)
+    private fun setupTouchControl() {
+        val gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (uiHidden) {
+                    uiHidden = false
+                    topBar.visibility = View.VISIBLE
+                    return true
+                }
+                return false
+            }
+
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (surfaceView.width > 0 && surfaceView.height > 0) {
+                    val normX = (e.x / surfaceView.width).coerceIn(0f, 1f)
+                    val normY = (e.y / surfaceView.height).coerceIn(0f, 1f)
+                    sendCommand("TAP:$normX,$normY")
+                }
+                return true
+            }
+        })
+
+        surfaceView.setOnTouchListener { _, event ->
+            gestureDetector.onTouchEvent(event)
+            true
+        }
     }
 
-    private fun updateLayoutForOrientation(orientation: Int) {
-        isLandscape = orientation == Configuration.ORIENTATION_LANDSCAPE
-        if (isLandscape) {
-            btnFullScreen.text = "عمودي"
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = (
-                View.SYSTEM_UI_FLAG_FULLSCREEN or
-                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-            )
+    private fun updateSurfaceAspect() {
+        val parent = surfaceView.parent as? View ?: return
+        val pw = parent.width
+        val ph = parent.height
+        if (pw == 0 || ph == 0) return
+
+        val params = surfaceView.layoutParams as FrameLayout.LayoutParams
+        if (isStretch) {
+            params.width = FrameLayout.LayoutParams.MATCH_PARENT
+            params.height = FrameLayout.LayoutParams.MATCH_PARENT
         } else {
-            btnFullScreen.text = "أفقي"
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
-        }
-        videoContainer.post { applyVideoAspectRatio() }
-        showOverlayTemporarily()
-    }
-
-    private fun applyVideoAspectRatio() {
-        val w = videoContainer.width
-        val h = videoContainer.height
-        if (w <= 0 || h <= 0) return
-        val ratio = 16f / 9f
-        val cRatio = w.toFloat() / h.toFloat()
-        val p = surfaceView.layoutParams as FrameLayout.LayoutParams
-        when (aspectMode) {
-            0 -> if (cRatio > ratio) { p.height = h; p.width = (h * ratio).toInt() }
-                 else { p.width = w; p.height = (w / ratio).toInt() }
-            1 -> if (cRatio > ratio) { p.width = w; p.height = (w / ratio).toInt() }
-                 else { p.height = h; p.width = (h * ratio).toInt() }
-            2 -> { p.width = w; p.height = h }
-        }
-        p.gravity = Gravity.CENTER
-        surfaceView.layoutParams = p
-    }
-
-    private fun showOverlayTemporarily() {
-        topOverlay.visibility = View.VISIBLE
-        hideHandler.removeCallbacks(hideRunnable)
-        hideHandler.postDelayed(hideRunnable, 3500)
-    }
-
-    override fun surfaceCreated(holder: SurfaceHolder) {
-        startDecoder(holder.surface)
-        startServers()
-    }
-
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
-    override fun surfaceDestroyed(holder: SurfaceHolder) { stopDecoder() }
-
-    private fun postStatus(msg: String, colorHex: String? = null) {
-        runOnUiThread {
-            tvStatus.text = msg
-            if (colorHex != null) statusDot.setBackgroundColor(Color.parseColor(colorHex))
-            showOverlayTemporarily()
-        }
-    }
-    private fun startDecoder(surface: Surface) {
-        synchronized(decoderLock) {
-            try {
-                try { videoDecoder?.stop(); videoDecoder?.release() } catch (_: Exception) {}
-                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 960, 540)
-                val decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                decoder.configure(format, surface, null, 0)
-                decoder.start()
-                videoDecoder = decoder
-                needSync = true
-            } catch (e: Exception) {
-                videoDecoder = null
-                postStatus("خطأ الفيديو: ${e.message ?: ""}".trim(), "#EF4444")
+            val videoRatio = 16f / 9f
+            val screenRatio = pw.toFloat() / ph.toFloat()
+            if (screenRatio > videoRatio) {
+                params.height = ph
+                params.width = (ph * videoRatio).toInt()
+            } else {
+                params.width = pw
+                params.height = (pw / videoRatio).toInt()
             }
         }
+        params.gravity = Gravity.CENTER
+        surfaceView.layoutParams = params
     }
-
-    private fun stopDecoder() {
-        synchronized(decoderLock) {
-            try { videoDecoder?.stop(); videoDecoder?.release() } catch (_: Exception) {}
-            videoDecoder = null
-        }
-    }
-
-    private fun isSyncPacket(data: ByteArray): Boolean {
-        val limit = minOf(data.size - 4, 16)
-        var i = 0
-        while (i <= limit) {
-            if (data[i].toInt() == 0 && data[i + 1].toInt() == 0) {
-                val nal = when {
-                    data[i + 2].toInt() == 1 -> data[i + 3].toInt() and 0x1F
-                    data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1 && i + 4 < data.size ->
-                        data[i + 4].toInt() and 0x1F
-                    else -> -1
-                }
-                if (nal >= 0) return nal == 5 || nal == 7
-            }
-            i++
-        }
-        return false
-    }
-
-    private fun feedDecoder(data: ByteArray, pts: Long) {
-        synchronized(decoderLock) {
-            val decoder = videoDecoder ?: return
-            if (needSync) {
-                if (!isSyncPacket(data)) return
-                needSync = false
-            }
-            try {
-                val inIndex = decoder.dequeueInputBuffer(10_000)
-                if (inIndex >= 0) {
-                    val buf = decoder.getInputBuffer(inIndex)
-                    buf?.clear()
-                    buf?.put(data)
-                    decoder.queueInputBuffer(inIndex, 0, data.size, pts, 0)
-                }
-                val info = MediaCodec.BufferInfo()
-                while (true) {
-                    val out = decoder.dequeueOutputBuffer(info, 0)
-                    if (out >= 0) decoder.releaseOutputBuffer(out, true)
-                    else if (out == MediaCodec.INFO_TRY_AGAIN_LATER) break
-                }
-            } catch (_: Exception) {}
-        }
-    }
-
-    private fun openServer(port: Int) = ServerSocket().apply {
-        reuseAddress = true
-        bind(InetSocketAddress(port))
-    }
-
-    private fun startServers() {
-        if (isRunning.getAndSet(true)) return
-
+    private fun startVideoServer() {
         Thread {
             try {
-                val server = openServer(8888)
-                videoServer = server
+                videoServer = ServerSocket(8888)
                 while (isRunning.get()) {
-                    val client = server.accept().apply { tcpNoDelay = true }
+                    val client = videoServer?.accept() ?: break
+                    client.tcpNoDelay = true
                     postStatus("متصل بالتلفاز", "#22C55E")
-                    synchronized(decoderLock) { needSync = true }
-                    try {
-                        val input = DataInputStream(client.getInputStream())
-                        while (isRunning.get()) {
-                            val length = input.readInt()
-                            if (length <= 0 || length > 2_000_000) break
-                            val pts = input.readLong()
-                            val data = ByteArray(length)
-                            input.readFully(data)
-                            feedDecoder(data, pts)
+                    runOnUiThread { updateSurfaceAspect() }
+
+                    val input = DataInputStream(client.getInputStream())
+                    val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 960, 540)
+                    videoDecoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
+                        configure(format, surfaceView.holder.surface, null, 0)
+                        start()
+                    }
+
+                    val bufferInfo = MediaCodec.BufferInfo()
+                    while (isRunning.get()) {
+                        val size = input.readInt()
+                        if (size <= 0 || size > 2_000_000) break
+                        val pts = input.readLong()
+                        val data = ByteArray(size)
+                        input.readFully(data)
+
+                        val inIndex = videoDecoder?.dequeueInputBuffer(10_000) ?: -1
+                        if (inIndex >= 0) {
+                            val buf = videoDecoder?.getInputBuffer(inIndex)
+                            buf?.clear()
+                            buf?.put(data)
+                            videoDecoder?.queueInputBuffer(inIndex, 0, size, pts, 0)
                         }
-                    } catch (e: Exception) {
-                        postStatus("سبب الانقطاع: ${e.javaClass.simpleName} ${e.message ?: ""}", "#EF4444")
-                        Thread.sleep(2000)
-                    } finally {
-                        try { client.close() } catch (_: Exception) {}
-                        postStatus("انقطع الاتصال بالتلفاز", "#EF4444")
+
+                        var outIndex = videoDecoder?.dequeueOutputBuffer(bufferInfo, 0) ?: -1
+                        while (outIndex >= 0) {
+                            videoDecoder?.releaseOutputBuffer(outIndex, true)
+                            outIndex = videoDecoder?.dequeueOutputBuffer(bufferInfo, 0) ?: -1
+                        }
                     }
                 }
-            } catch (e: Exception) {
-                if (isRunning.get()) postStatus("خطأ منفذ الفيديو: ${e.message ?: ""}", "#EF4444")
+            } catch (_: Exception) {
+                postStatus("في انتظار اتصال التلفاز...", "#F59E0B")
             }
         }.start()
+    }
 
+    private fun startAudioServer() {
         Thread {
             try {
+                audioServer = ServerSocket(8889)
                 val sampleRate = 48000
                 val minBuf = AudioTrack.getMinBufferSize(
-                    sampleRate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
+                    sampleRate,
+                    AudioFormat.CHANNEL_OUT_STEREO,
+                    AudioFormat.ENCODING_PCM_16BIT
                 )
-                val builder = AudioTrack.Builder()
+                audioTrack = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -272,55 +232,82 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     )
                     .setBufferSizeInBytes(minBuf * 2)
                     .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+                audioTrack?.play()
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                }
-
-                val track = builder.build()
-                audioTrack = track
-                track.play()
-
-                val server = openServer(8889)
-                audioServer = server
                 while (isRunning.get()) {
-                    val client = server.accept().apply { tcpNoDelay = true }
+                    val client = audioServer?.accept() ?: break
+                    client.tcpNoDelay = true
+                    val input = DataInputStream(client.getInputStream())
                     var firstPacket = true
-                    try {
-                        val input = DataInputStream(client.getInputStream())
-                        while (isRunning.get()) {
-                            val length = input.readInt()
-                            if (length <= 0 || length > 200_000) break
-                            val data = ByteArray(length)
-                            input.readFully(data)
-                            if (firstPacket) {
-                                firstPacket = false
-                                postStatus("متصل بالتلفاز + الصوت يعمل", "#22C55E")
+
+                    while (isRunning.get()) {
+                        val length = input.readInt()
+                        if (length == -1) {
+                            val msgLen = input.readInt()
+                            if (msgLen > 0 && msgLen < 1000) {
+                                val msgBytes = ByteArray(msgLen)
+                                input.readFully(msgBytes)
+                                val diagMsg = String(msgBytes, Charsets.UTF_8)
+                                postStatus(diagMsg, "#F59E0B")
                             }
-                            track.write(data, 0, data.size)
+                            break
                         }
-                    } catch (_: Exception) {
-                    } finally {
-                        try { client.close() } catch (_: Exception) {}
+                        if (length <= 0 || length > 200_000) break
+                        val data = ByteArray(length)
+                        input.readFully(data)
+                        if (firstPacket) {
+                            firstPacket = false
+                            postStatus("متصل بالتلفاز + الصوت يعمل", "#22C55E")
+                        }
+                        audioTrack?.write(data, 0, data.size)
                     }
                 }
-            } catch (e: Exception) {
-                if (isRunning.get()) postStatus("خطأ في الصوت: ${e.message ?: ""}", "#EF4444")
-            }
+            } catch (_: Exception) {}
         }.start()
     }
 
-    private fun stopServers() {
-        isRunning.set(false)
-        try { videoServer?.close() } catch (_: Exception) {}
-        try { audioServer?.close() } catch (_: Exception) {}
-        try { audioTrack?.stop(); audioTrack?.release() } catch (_: Exception) {}
-        videoServer = null; audioServer = null; audioTrack = null
+    private fun startControlServer() {
+        Thread {
+            try {
+                controlServer = ServerSocket(8890)
+                while (isRunning.get()) {
+                    val client = controlServer?.accept() ?: break
+                    client.tcpNoDelay = true
+                    controlWriter = PrintWriter(client.getOutputStream(), true)
+                }
+            } catch (_: Exception) {}
+        }.start()
+    }
+
+    private fun sendCommand(cmd: String) {
+        Thread {
+            try {
+                controlWriter?.println(cmd)
+            } catch (_: Exception) {}
+        }.start()
+    }
+
+    private fun postStatus(text: String, colorHex: String) {
+        runOnUiThread {
+            tvStatus.text = text
+            try {
+                tvStatus.setTextColor(android.graphics.Color.parseColor(colorHex))
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun getLocalIpAddress(): String {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        val ip = wm.connectionInfo.ipAddress
+        return "${ip and 0xff}.${ip shr 8 and 0xff}.${ip shr 16 and 0xff}.${ip shr 24 and 0xff}"
     }
 
     override fun onDestroy() {
-        stopServers()
-        stopDecoder()
+        isRunning.set(false)
+        try { videoDecoder?.stop(); videoDecoder?.release() } catch (_: Exception) {}
+        try { audioTrack?.stop(); audioTrack?.release() } catch (_: Exception) {}
+        try { videoServer?.close(); audioServer?.close(); controlServer?.close() } catch (_: Exception) {}
         super.onDestroy()
     }
 }
