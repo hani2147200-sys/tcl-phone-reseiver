@@ -274,3 +274,113 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             if (length <= 0 || length > 1_000_000) break
                             val pts = input.readLong()
                             val data = ByteArray(length)
+                            input.readFully(data)
+
+                            if (basePts < 0) {
+                                basePts = pts
+                                baseTimeMs = System.currentTimeMillis()
+                            } else {
+                                val targetElapsedMs = (pts - basePts) / 1000L
+                                val actualElapsedMs = System.currentTimeMillis() - baseTimeMs
+                                val sleepMs = targetElapsedMs - actualElapsedMs
+                                if (sleepMs in 1..60) {
+                                    Thread.sleep(sleepMs)
+                                } else if (sleepMs < -150) {
+                                    basePts = pts
+                                    baseTimeMs = System.currentTimeMillis()
+                                }
+                            }
+                            feedDecoder(data, pts)
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        try { client.close() } catch (_: Exception) {}
+                        postStatus("انقطع الاتصال بالتلفاز", "#EF4444")
+                    }
+                }
+            } catch (e: Exception) {
+                if (isRunning.get()) {
+                    postStatus("خطأ منفذ الفيديو: ${e.message ?: ""}".trim(), "#EF4444")
+                }
+            }
+        }.start()
+
+        // 2. استقبال الصوت (8889)
+        Thread {
+            try {
+                val sampleRate = 48000
+                val minBuf = AudioTrack.getMinBufferSize(
+                    sampleRate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
+                )
+                val builder = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(minBuf * 2)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                }
+
+                val track = builder.build()
+                audioTrack = track
+                track.play()
+
+                val server = openServer(8889)
+                audioServer = server
+                while (isRunning.get()) {
+                    val client = server.accept().apply { tcpNoDelay = true }
+                    var firstPacket = true
+                    try {
+                        val input = DataInputStream(client.getInputStream())
+                        while (isRunning.get()) {
+                            val length = input.readInt()
+                            if (length <= 0 || length > 200_000) break
+                            val data = ByteArray(length)
+                            input.readFully(data)
+                            if (firstPacket) {
+                                firstPacket = false
+                                postStatus("متصل بالتلفاز + الصوت يعمل", "#22C55E")
+                            }
+                            track.write(data, 0, data.size)
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        try { client.close() } catch (_: Exception) {}
+                    }
+                }
+            } catch (e: Exception) {
+                if (isRunning.get()) {
+                    postStatus("خطأ في الصوت: ${e.message ?: ""}".trim(), "#EF4444")
+                }
+            }
+        }.start()
+    }
+
+    private fun stopServers() {
+        isRunning.set(false)
+        try { videoServer?.close() } catch (_: Exception) {}
+        try { audioServer?.close() } catch (_: Exception) {}
+        try { audioTrack?.stop(); audioTrack?.release() } catch (_: Exception) {}
+        videoServer = null
+        audioServer = null
+        audioTrack = null
+    }
+
+    override fun onDestroy() {
+        stopServers()
+        stopDecoder()
+        super.onDestroy()
+    }
+}
