@@ -1,6 +1,5 @@
 package com.dz.tclreceiver
 
-
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color
@@ -39,7 +38,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private val decoderLock = Any()
     private var needSync = true
     private var isLandscape = false
-    private var aspectMode = 0 // 0 = متناسق 16:9, 1 = تكبير Zoom, 2 = تمديد Stretch
+    private var aspectMode = 0
     private val hideHandler = Handler(Looper.getMainLooper())
     private val hideRunnable = Runnable { topOverlay.visibility = View.GONE }
 
@@ -59,20 +58,14 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         surfaceView.holder.addCallback(this)
 
         videoContainer.setOnClickListener {
-            if (topOverlay.visibility == View.VISIBLE) {
-                topOverlay.visibility = View.GONE
-            } else {
-                showOverlayTemporarily()
-            }
+            if (topOverlay.visibility == View.VISIBLE) topOverlay.visibility = View.GONE
+            else showOverlayTemporarily()
         }
 
         btnFullScreen.setOnClickListener {
             isLandscape = !isLandscape
-            requestedOrientation = if (isLandscape) {
-                ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-            } else {
-                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            }
+            requestedOrientation = if (isLandscape) ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
 
         btnAspect.setOnClickListener {
@@ -94,9 +87,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun updateLayoutForOrientation(orientation: Int) {
-        val isLand = orientation == Configuration.ORIENTATION_LANDSCAPE
-        isLandscape = isLand
-        if (isLand) {
+        isLandscape = orientation == Configuration.ORIENTATION_LANDSCAPE
+        if (isLandscape) {
             btnFullScreen.text = "عمودي"
             @Suppress("DEPRECATION")
             window.decorView.systemUiVisibility = (
@@ -114,40 +106,21 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun applyVideoAspectRatio() {
-        val containerW = videoContainer.width
-        val containerH = videoContainer.height
-        if (containerW <= 0 || containerH <= 0) return
-
-        val videoRatio = 16f / 9f
-        val containerRatio = containerW.toFloat() / containerH.toFloat()
-
-        val params = surfaceView.layoutParams as FrameLayout.LayoutParams
+        val w = videoContainer.width
+        val h = videoContainer.height
+        if (w <= 0 || h <= 0) return
+        val ratio = 16f / 9f
+        val cRatio = w.toFloat() / h.toFloat()
+        val p = surfaceView.layoutParams as FrameLayout.LayoutParams
         when (aspectMode) {
-            0 -> {
-                if (containerRatio > videoRatio) {
-                    params.height = containerH
-                    params.width = (containerH * videoRatio).toInt()
-                } else {
-                    params.width = containerW
-                    params.height = (containerW / videoRatio).toInt()
-                }
-            }
-            1 -> {
-                if (containerRatio > videoRatio) {
-                    params.width = containerW
-                    params.height = (containerW / videoRatio).toInt()
-                } else {
-                    params.height = containerH
-                    params.width = (containerH * videoRatio).toInt()
-                }
-            }
-            2 -> {
-                params.width = containerW
-                params.height = containerH
-            }
+            0 -> if (cRatio > ratio) { p.height = h; p.width = (h * ratio).toInt() }
+                 else { p.width = w; p.height = (w / ratio).toInt() }
+            1 -> if (cRatio > ratio) { p.width = w; p.height = (w / ratio).toInt() }
+                 else { p.height = h; p.width = (h * ratio).toInt() }
+            2 -> { p.width = w; p.height = h }
         }
-        params.gravity = Gravity.CENTER
-        surfaceView.layoutParams = params
+        p.gravity = Gravity.CENTER
+        surfaceView.layoutParams = p
     }
 
     private fun showOverlayTemporarily() {
@@ -162,10 +135,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
-
-    override fun surfaceDestroyed(holder: SurfaceHolder) {
-        stopDecoder()
-    }
+    override fun surfaceDestroyed(holder: SurfaceHolder) { stopDecoder() }
 
     private fun postStatus(msg: String, colorHex: String? = null) {
         runOnUiThread {
@@ -174,7 +144,6 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             showOverlayTemporarily()
         }
     }
-
     private fun startDecoder(surface: Surface) {
         synchronized(decoderLock) {
             try {
@@ -187,7 +156,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 needSync = true
             } catch (e: Exception) {
                 videoDecoder = null
-                postStatus("خطأ في الفيديو: ${e.message ?: ""}".trim(), "#EF4444")
+                postStatus("خطأ الفيديو: ${e.message ?: ""}".trim(), "#EF4444")
             }
         }
     }
@@ -235,27 +204,21 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val info = MediaCodec.BufferInfo()
                 while (true) {
                     val out = decoder.dequeueOutputBuffer(info, 0)
-                    if (out >= 0) {
-                        decoder.releaseOutputBuffer(out, true)
-                    } else if (out == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                        break
-                    }
+                    if (out >= 0) decoder.releaseOutputBuffer(out, true)
+                    else if (out == MediaCodec.INFO_TRY_AGAIN_LATER) break
                 }
             } catch (_: Exception) {}
         }
     }
 
-    private fun openServer(port: Int): ServerSocket {
-        return ServerSocket().apply {
-            reuseAddress = true
-            bind(InetSocketAddress(port))
-        }
+    private fun openServer(port: Int) = ServerSocket().apply {
+        reuseAddress = true
+        bind(InetSocketAddress(port))
     }
 
     private fun startServers() {
         if (isRunning.getAndSet(true)) return
 
-        // 1. استقبال الفيديو (8888)
         Thread {
             try {
                 val server = openServer(8888)
@@ -264,48 +227,29 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     val client = server.accept().apply { tcpNoDelay = true }
                     postStatus("متصل بالتلفاز", "#22C55E")
                     synchronized(decoderLock) { needSync = true }
-
-                    var basePts = -1L
-                    var baseTimeMs = -1L
                     try {
                         val input = DataInputStream(client.getInputStream())
                         while (isRunning.get()) {
                             val length = input.readInt()
-                            if (length <= 0 || length > 1_000_000) break
+                            if (length <= 0 || length > 2_000_000) break
                             val pts = input.readLong()
                             val data = ByteArray(length)
                             input.readFully(data)
-
-                            if (basePts < 0) {
-                                basePts = pts
-                                baseTimeMs = System.currentTimeMillis()
-                            } else {
-                                val targetElapsedMs = (pts - basePts) / 1000L
-                                val actualElapsedMs = System.currentTimeMillis() - baseTimeMs
-                                val sleepMs = targetElapsedMs - actualElapsedMs
-                                if (sleepMs in 1..60) {
-                                    Thread.sleep(sleepMs)
-                                } else if (sleepMs < -150) {
-                                    basePts = pts
-                                    baseTimeMs = System.currentTimeMillis()
-                                }
-                            }
                             feedDecoder(data, pts)
                         }
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        postStatus("سبب الانقطاع: ${e.javaClass.simpleName} ${e.message ?: ""}", "#EF4444")
+                        Thread.sleep(2000)
                     } finally {
                         try { client.close() } catch (_: Exception) {}
                         postStatus("انقطع الاتصال بالتلفاز", "#EF4444")
                     }
                 }
             } catch (e: Exception) {
-                if (isRunning.get()) {
-                    postStatus("خطأ منفذ الفيديو: ${e.message ?: ""}".trim(), "#EF4444")
-                }
+                if (isRunning.get()) postStatus("خطأ منفذ الفيديو: ${e.message ?: ""}", "#EF4444")
             }
         }.start()
 
-        // 2. استقبال الصوت (8889)
         Thread {
             try {
                 val sampleRate = 48000
@@ -361,9 +305,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     }
                 }
             } catch (e: Exception) {
-                if (isRunning.get()) {
-                    postStatus("خطأ في الصوت: ${e.message ?: ""}".trim(), "#EF4444")
-                }
+                if (isRunning.get()) postStatus("خطأ في الصوت: ${e.message ?: ""}", "#EF4444")
             }
         }.start()
     }
@@ -373,9 +315,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         try { videoServer?.close() } catch (_: Exception) {}
         try { audioServer?.close() } catch (_: Exception) {}
         try { audioTrack?.stop(); audioTrack?.release() } catch (_: Exception) {}
-        videoServer = null
-        audioServer = null
-        audioTrack = null
+        videoServer = null; audioServer = null; audioTrack = null
     }
 
     override fun onDestroy() {
