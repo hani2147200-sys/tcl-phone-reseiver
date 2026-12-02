@@ -7,6 +7,8 @@
 
     <application
         android:allowBackup="true"
+        android:icon="@drawable/image_9bc2f2f9"
+        
         android:label="TCL Phone Receiver"
         android:theme="@style/Theme.AppCompat.NoActionBar">
 
